@@ -65,6 +65,13 @@ const REQUEST_DOC_FIELDS = [
   { name: "pan", maxCount: 1 },
 ];
 
+/** Best-effort removal of uploaded temp files when a request is rejected or rolled back. */
+function cleanupFiles(files) {
+  for (const f of files || []) {
+    if (f && f.path) fs.unlink(f.path, () => {});
+  }
+}
+
 /**
  * Buyer creates a purchase request and attaches their citizenship certificate
  * and PAN card. Documents are stored off-chain and stay hidden from the seller
@@ -76,30 +83,86 @@ router.post(
   requireKyc,
   docUpload.fields(REQUEST_DOC_FIELDS),
   asyncHandler(async (req, res) => {
+    const uploaded = req.files || {};
+    const citizenship = (uploaded.citizenship || [])[0];
+    const pan = (uploaded.pan || [])[0];
+    const uploadedFiles = [citizenship, pan].filter(Boolean);
+
     const propertyId = req.body.propertyId;
-    if (!propertyId) return res.status(400).json({ error: "propertyId is required." });
+    if (!propertyId) {
+      cleanupFiles(uploadedFiles);
+      return res.status(400).json({ error: "propertyId is required." });
+    }
 
     const { rows } = await pool.query("SELECT * FROM properties WHERE id = $1", [propertyId]);
     const property = rows[0];
-    if (!property) return res.status(404).json({ error: "Property not found." });
+    if (!property) {
+      cleanupFiles(uploadedFiles);
+      return res.status(404).json({ error: "Property not found." });
+    }
     if (property.status !== "listed") {
+      cleanupFiles(uploadedFiles);
       return res.status(400).json({ error: "This property is not listed for sale." });
     }
+    if (!property.nft_token_id) {
+      cleanupFiles(uploadedFiles);
+      return res.status(400).json({ error: "This property has not been minted on-chain yet." });
+    }
     if (property.owner_wallet === req.user.wallet_address) {
+      cleanupFiles(uploadedFiles);
       return res.status(400).json({ error: "You cannot request your own property." });
     }
 
     // Both identity documents are required.
-    const uploaded = req.files || {};
-    const citizenship = (uploaded.citizenship || [])[0];
-    const pan = (uploaded.pan || [])[0];
     if (!citizenship || !pan) {
-      // Remove anything already written to disk before rejecting.
-      [citizenship, pan].filter(Boolean).forEach((f) => fs.unlink(f.path, () => {}));
+      cleanupFiles(uploadedFiles);
       return res.status(400).json({
         error: "Please attach both your citizenship certificate and your PAN card.",
       });
     }
+
+    // Verify the property is minted and actively listed on-chain before creating
+    // a DB record so failed/stale listings never leave orphan Pending requests.
+    let listing;
+    let onchainOwner;
+    try {
+      listing = await chain.getListing(property.nft_token_id);
+      onchainOwner = await chain.ownerOf(property.nft_token_id);
+    } catch (err) {
+      cleanupFiles(uploadedFiles);
+      return res.status(503).json({ error: "Could not verify on-chain listing: " + err.message });
+    }
+
+    if (!onchainOwner) {
+      cleanupFiles(uploadedFiles);
+      return res.status(409).json({
+        error:
+          "This property's NFT is not on the current blockchain (the local Hardhat node may have been restarted). Run \"cd backend && npm run chain:resync\" and ask the owner to list it again.",
+      });
+    }
+
+    if (!listing.active) {
+      cleanupFiles(uploadedFiles);
+      await pool.query(
+        "UPDATE properties SET status = 'verified', price = NULL, updated_at = NOW() WHERE id = $1 AND status = 'listed'",
+        [property.id]
+      );
+      return res.status(409).json({
+        error:
+          "This property is not actively listed on-chain. Its status has been reset to verified so the owner can list it again.",
+      });
+    }
+
+    if (listing.seller.toLowerCase() === req.user.wallet_address) {
+      cleanupFiles(uploadedFiles);
+      return res.status(400).json({ error: "You cannot request your own property." });
+    }
+
+    if (onchainOwner.toLowerCase() !== listing.seller.toLowerCase()) {
+      cleanupFiles(uploadedFiles);
+      return res.status(409).json({ error: "Seller no longer owns this property NFT on-chain." });
+    }
+
     const attachments = [
       { file: citizenship, docType: "citizenship" },
       { file: pan, docType: "pan" },
@@ -141,6 +204,33 @@ router.post(
         sellerWallet: property.owner_wallet,
       },
     });
+  })
+);
+
+/**
+ * Cancel/rollback an unlinked Pending request if the buyer's MetaMask transaction
+ * was rejected or reverted before reaching the blockchain.
+ */
+router.delete(
+  "/:id",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const request = await loadRequest(req.params.id);
+    if (!request) return res.status(404).json({ error: "Request not found." });
+    if (request.buyer_wallet !== req.user.wallet_address) {
+      return res.status(403).json({ error: "Only the buyer can cancel this request." });
+    }
+    if (request.status !== "Pending" || request.onchain_request_id || request.create_tx_hash) {
+      return res.status(400).json({ error: "Only unconfirmed draft requests can be cancelled." });
+    }
+
+    const docs = await pool.query("SELECT file_path FROM documents WHERE request_id = $1", [request.id]);
+    await pool.query("DELETE FROM requests WHERE id = $1", [request.id]);
+    for (const d of docs.rows) {
+      if (d.file_path) fs.unlink(d.file_path, () => {});
+    }
+
+    res.json({ message: "Draft request cancelled." });
   })
 );
 

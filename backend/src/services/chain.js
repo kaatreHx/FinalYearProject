@@ -158,11 +158,18 @@ async function getOnchainRequest(onchainRequestId) {
   return marketRead().getRequest(onchainRequestId);
 }
 
+/** Read an on-chain listing after verifying LandMarketplace is deployed. */
+async function getListing(tokenId) {
+  await ensureDeployed(config.marketplaceAddress, "LandMarketplace");
+  return marketRead().listings(tokenId);
+}
+
 const STATUS_NAMES = ["Pending", "Accepted", "GovApproved", "Paid", "Rejected"];
 
 module.exports = {
   provider,
   govWallet,
+  ensureDeployed,
   assertSuccessfulTx,
   mintProperty,
   govApproveRequest,
@@ -171,6 +178,7 @@ module.exports = {
   ownerOf,
   nextFreeTokenId,
   getOnchainRequest,
+  getListing,
   nftRead,
   marketRead,
   STATUS_NAMES,

@@ -1,12 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { api, getToken, setToken } from "../lib/api";
-import { connectWallet } from "../lib/ethers";
+import { connectWallet, shortAddr } from "../lib/ethers";
+import { useToast } from "./ToastContext";
 
 const AUTH_KEY = "lc_auth";
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
+  const toast = useToast();
   const [user, setUser] = useState(null);
   const [address, setAddress] = useState(null);
   const [connecting, setConnecting] = useState(false);
@@ -19,7 +21,10 @@ export function AuthProvider({ children }) {
     setAddress(null);
   }, []);
 
-  const logout = clearSession;
+  const logout = useCallback(() => {
+    clearSession();
+    toast.info("Signed out", "Your wallet session has been cleared.");
+  }, [clearSession, toast]);
 
   /** On load, restore the session from the stored token. */
   useEffect(() => {
@@ -30,6 +35,14 @@ export function AuthProvider({ children }) {
       }
       try {
         const { user } = await api.get("/api/auth/me");
+        if (window.ethereum?.request) {
+          const accounts = await window.ethereum.request({ method: "eth_accounts" });
+          if (accounts?.length && accounts[0].toLowerCase() !== user.wallet.toLowerCase()) {
+            clearSession();
+            setReady(true);
+            return;
+          }
+        }
         setUser(user);
         setAddress(user.wallet);
       } catch {
@@ -47,7 +60,12 @@ export function AuthProvider({ children }) {
       const next = accounts && accounts[0] ? accounts[0].toLowerCase() : null;
       // Disconnected, or a different account was selected: end the session so
       // the user can sign in as the new account.
-      if (!next || (address && next !== address)) clearSession();
+      if (!next || (address && next !== address)) {
+        if (address) {
+          toast.info("Wallet changed", "Session cleared. Connect again to sign in with the selected account.");
+        }
+        clearSession();
+      }
     };
     const handleChainChanged = () => window.location.reload();
 
@@ -57,7 +75,7 @@ export function AuthProvider({ children }) {
       window.ethereum.removeListener("accountsChanged", handleAccountsChanged);
       window.ethereum.removeListener("chainChanged", handleChainChanged);
     };
-  }, [address, clearSession]);
+  }, [address, clearSession, toast]);
 
   /** Connect MetaMask and perform the full wallet login. */
   const connect = useCallback(async () => {
@@ -71,11 +89,17 @@ export function AuthProvider({ children }) {
       localStorage.setItem(AUTH_KEY, JSON.stringify({ wallet }));
       setUser(user);
       setAddress(user.wallet);
+      toast.success(
+        "Wallet connected",
+        user.role === "government"
+          ? `Signed in as Government (${shortAddr(user.wallet)}).`
+          : `Signed in with ${shortAddr(user.wallet)}.`
+      );
       return user;
     } finally {
       setConnecting(false);
     }
-  }, []);
+  }, [toast]);
 
   const refresh = useCallback(async () => {
     const { user } = await api.get("/api/auth/me");

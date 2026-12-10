@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api";
+import { useToast } from "../context/ToastContext";
 import { formatEth, formatDate } from "../lib/format";
 import { shortAddr } from "../lib/ethers";
 import Modal from "../components/Modal";
@@ -14,6 +15,7 @@ const TABS = [
 ];
 
 export default function Government() {
+  const toast = useToast();
   const [tab, setTab] = useState("kyc");
   const [stats, setStats] = useState(null);
   const [items, setItems] = useState([]);
@@ -70,18 +72,28 @@ export default function Government() {
     act(`kyc-${id}`, async () => {
       await api.patch(`/api/government/kyc/${id}`, { action: "approve" });
       setNotice("KYC approved.");
+      toast.success("KYC approved", "Applicant identity has been verified.");
     });
 
   const approveProperty = (id) =>
     act(`prop-${id}`, async () => {
       const res = await api.patch(`/api/government/properties/${id}/approve`);
       setNotice(res.message + (res.txHash ? ` Mint tx ${res.txHash.slice(0, 12)}…` : ""));
+      toast.success(
+        "Property verified & minted",
+        res.tokenId ? `NFT #${res.tokenId} minted to the owner on-chain.` : res.message,
+        { meta: res.txHash ? `tx ${shortAddr(res.txHash)}` : undefined }
+      );
     });
 
   const approveRequest = (id) =>
     act(`req-${id}`, async () => {
       const res = await api.patch(`/api/government/requests/${id}/approve`);
-      setNotice(res.message || "Transfer approved.");
+      const msg = res.message || "Transfer approved.";
+      setNotice(msg);
+      toast.success("Transfer approved", msg, {
+        meta: res.txHash ? `tx ${shortAddr(res.txHash)}` : undefined,
+      });
     });
 
   const act = async (key, fn) => {
@@ -93,6 +105,7 @@ export default function Government() {
       await refresh();
     } catch (err) {
       setError(err.message);
+      toast.error("Action failed", err.message);
     } finally {
       setBusy("");
     }
@@ -103,10 +116,13 @@ export default function Government() {
     await act(`reject-${id}`, async () => {
       if (kind === "kyc") {
         await api.patch(`/api/government/kyc/${id}`, { action: "reject", reason });
+        toast.info("KYC rejected", "The KYC application was rejected.");
       } else if (kind === "property") {
         await api.patch(`/api/government/properties/${id}/reject`, { reason });
+        toast.info("Property rejected", "The property submission was rejected.");
       } else {
         await api.patch(`/api/government/requests/${id}/reject`, { reason });
+        toast.info("Transfer rejected", "The purchase request was rejected.");
       }
       setNotice("Rejected.");
     });

@@ -258,10 +258,28 @@ router.get(
       ownershipDocs = docs.rows.map(serializeOwnershipDoc);
     }
 
+    // Check live on-chain state (non-blocking) so the UI can detect if the
+    // local Hardhat chain was reset and needs resync/re-listing.
+    let chainStatus = null;
+    if (property.nft_token_id) {
+      try {
+        const onchainOwner = await chain.ownerOf(property.nft_token_id);
+        const listing = await chain.getListing(property.nft_token_id);
+        chainStatus = {
+          minted: !!onchainOwner,
+          onchainOwner: onchainOwner ? onchainOwner.toLowerCase() : null,
+          listed: !!listing.active,
+        };
+      } catch {
+        chainStatus = null;
+      }
+    }
+
     res.json({
       property: serializeProperty(property),
       history: history.rows.map(serializeHistory),
       ownershipDocs,
+      chainStatus,
     });
   })
 );

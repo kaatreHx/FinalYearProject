@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 import { api } from "../lib/api";
 import { kycStatusMeta } from "../lib/format";
 import StatusBadge from "../components/StatusBadge";
@@ -13,6 +14,7 @@ import PhoneInput from "../components/PhoneInput";
  */
 export default function Profile() {
   const { user, refresh, isGovernment } = useAuth();
+  const toast = useToast();
   const [form, setForm] = useState({ fullName: "", email: "", phone: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -38,9 +40,12 @@ export default function Profile() {
     try {
       const res = await api.patch("/api/auth/me", form);
       await refresh();
-      setSuccess(res.message || "Profile updated.");
+      const msg = res.message || "Profile updated.";
+      setSuccess(msg);
+      toast.success("Profile updated", msg);
     } catch (err) {
       setError(err.message);
+      toast.error("Update failed", err.message);
     } finally {
       setBusy(false);
     }
@@ -53,6 +58,7 @@ export default function Profile() {
     try {
       await navigator.clipboard.writeText(user?.wallet || "");
       setCopied("wallet");
+      toast.info("Wallet copied", "Wallet address copied to clipboard.");
       setTimeout(() => setCopied(""), 1500);
     } catch {
       /* clipboard not available */

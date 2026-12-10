@@ -16,7 +16,9 @@ module.exports = {
       chainId: 31337,
     },
     localhost: {
-      url: "http://127.0.0.1:8545",
+      // RPC_URL lets the Docker Compose deploy container reach the `chain`
+      // service (http://chain:8545). Local development keeps the default.
+      url: process.env.RPC_URL || "http://127.0.0.1:8545",
       chainId: 31337,
     },
   },

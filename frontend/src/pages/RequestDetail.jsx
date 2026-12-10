@@ -3,8 +3,9 @@ import { useParams, Link } from "react-router-dom";
 import { ethers } from "ethers";
 import { api } from "../lib/api";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 import { formatEth, formatDateTime, requestStatusMeta } from "../lib/format";
-import { getSigner, marketContract, shortAddr } from "../lib/ethers";
+import { getSigner, marketContract, shortAddr, formatChainError } from "../lib/ethers";
 import StatusBadge from "../components/StatusBadge";
 import Loader from "../components/Loader";
 
@@ -19,6 +20,7 @@ const DOC_LABELS = {
 export default function RequestDetail() {
   const { id } = useParams();
   const { user, isGovernment } = useAuth();
+  const toast = useToast();
 
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -56,7 +58,9 @@ export default function RequestDetail() {
       await fn();
       await load();
     } catch (err) {
-      setError(err.message);
+      const msg = formatChainError(err);
+      setError(msg);
+      toast.error("Action failed", msg);
     } finally {
       setBusy("");
     }
@@ -64,50 +68,74 @@ export default function RequestDetail() {
 
   const sellerAccept = () =>
     run("accept", async () => {
-      const signer = await getSigner();
+      if (!r.onchainRequestId) {
+        throw new Error("This request is not linked on-chain yet.");
+      }
+      const signer = await getSigner(user?.wallet);
       const market = marketContract(signer);
       const tx = await market.acceptRequest(r.onchainRequestId);
       await tx.wait();
       await api.patch(`/api/requests/${r.id}/accept`, { txHash: tx.hash });
-      setNotice("Request accepted. Documents are now visible to you.");
+      const msg = "Request accepted. Documents are now visible to you.";
+      setNotice(msg);
+      toast.success("Request accepted", msg, { meta: `tx ${shortAddr(tx.hash)}` });
     });
 
   const sellerReject = () =>
     run("reject", async () => {
+      let txHash = "";
       if (r.onchainRequestId) {
         try {
-          const signer = await getSigner();
+          const signer = await getSigner(user?.wallet);
           const market = marketContract(signer);
           const tx = await market.rejectRequest(r.onchainRequestId);
           await tx.wait();
+          txHash = tx.hash;
         } catch {
           /* on-chain reject is best-effort */
         }
       }
       await api.patch(`/api/requests/${r.id}/reject`, { reason: "Rejected by seller" });
       setNotice("Request rejected.");
+      toast.info("Request rejected", "The purchase request was rejected.", {
+        meta: txHash ? `tx ${shortAddr(txHash)}` : undefined,
+      });
     });
 
   const govApprove = () =>
     run("govApprove", async () => {
       const res = await api.patch(`/api/government/requests/${r.id}/approve`);
-      setNotice(res.message || "Approved. Buyer may now pay.");
+      const msg = res.message || "Approved. Buyer may now pay.";
+      setNotice(msg);
+      toast.success("Transfer approved", msg, {
+        meta: res.txHash ? `tx ${shortAddr(res.txHash)}` : undefined,
+      });
     });
 
   const govReject = () =>
     run("govReject", async () => {
       await api.patch(`/api/government/requests/${r.id}/reject`, { reason: "Rejected by government" });
       setNotice("Request rejected.");
+      toast.info("Request rejected", "The transfer request was rejected by the government.");
     });
 
   const buyerPay = () =>
     run("pay", async () => {
-      const signer = await getSigner();
+      if (!r.onchainRequestId) {
+        throw new Error("This request is not linked on-chain yet.");
+      }
+      const signer = await getSigner(user?.wallet);
       const market = marketContract(signer);
-      const tx = await market.payAndTransfer(r.onchainRequestId, { value: BigInt(r.price) });
+      const onchainReq = await market.getRequest(r.onchainRequestId);
+      if (Number(onchainReq.status) !== 2) {
+        throw new Error("This request is not government-approved on-chain.");
+      }
+      const tx = await market.payAndTransfer(r.onchainRequestId, { value: onchainReq.price });
       await tx.wait();
       await api.patch(`/api/requests/${r.id}/paid`, { txHash: tx.hash });
-      setNotice("Payment complete. Ownership transferred to you.");
+      const msg = "Payment complete. Ownership transferred to you.";
+      setNotice(msg);
+      toast.success("Purchase complete", msg, { meta: `tx ${shortAddr(tx.hash)}` });
     });
 
   return (

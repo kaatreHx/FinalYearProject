@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 import { api } from "../lib/api";
 import { kycStatusMeta } from "../lib/format";
 import StatusBadge from "../components/StatusBadge";
@@ -18,6 +19,7 @@ const EMPTY = {
 
 export default function Kyc() {
   const { user, isGovernment, refresh } = useAuth();
+  const toast = useToast();
   const [form, setForm] = useState(EMPTY);
   const [file, setFile] = useState(null);
   const [kyc, setKyc] = useState(null);
@@ -61,9 +63,12 @@ export default function Kyc() {
       await refresh();
       const data = await api.get("/api/kyc/me");
       setKyc(data.kyc);
-      setSuccess("Your KYC has been submitted. The government will review it shortly.");
+      const msg = "Your KYC has been submitted. The government will review it shortly.";
+      setSuccess(msg);
+      toast.success("KYC submitted", msg);
     } catch (err) {
       setError(err.message);
+      toast.error("KYC submission failed", err.message);
     } finally {
       setBusy(false);
     }

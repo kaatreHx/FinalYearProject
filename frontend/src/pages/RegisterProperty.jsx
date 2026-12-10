@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
+import { useToast } from "../context/ToastContext";
 
 const EMPTY = {
   title: "",
@@ -18,6 +19,7 @@ export default function RegisterProperty() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const navigate = useNavigate();
+  const toast = useToast();
 
   // Free the preview object URLs when they change or the page unmounts.
   useEffect(() => {
@@ -49,9 +51,14 @@ export default function RegisterProperty() {
       for (const file of docs) fd.append("documents", file);
 
       const { property } = await api.postForm("/api/properties", fd);
+      toast.success(
+        "Property registered",
+        `“${property.title}” was submitted for government verification.`
+      );
       navigate(`/properties/${property.id}`);
     } catch (err) {
       setError(err.message);
+      toast.error("Registration failed", err.message);
     } finally {
       setBusy(false);
     }

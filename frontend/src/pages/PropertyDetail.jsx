@@ -3,8 +3,17 @@ import { useParams, useNavigate, Link } from "react-router-dom";
 import { ethers } from "ethers";
 import { api } from "../lib/api";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 import { formatEth, formatDate, formatDateTime, propertyStatusMeta } from "../lib/format";
-import { getSigner, nftContract, marketContract, MARKETPLACE_ADDRESS, shortAddr } from "../lib/ethers";
+import {
+  getSigner,
+  nftContract,
+  marketContract,
+  MARKETPLACE_ADDRESS,
+  shortAddr,
+  formatChainError,
+  extractRequestIdFromReceipt,
+} from "../lib/ethers";
 import StatusBadge from "../components/StatusBadge";
 import Modal from "../components/Modal";
 import Loader from "../components/Loader";
@@ -13,6 +22,7 @@ export default function PropertyDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { user, address, kycApproved, isGovernment } = useAuth();
+  const toast = useToast();
 
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -42,10 +52,17 @@ export default function PropertyDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  if (error) return <div className="page"><div className="alert alert-danger">{error}</div></div>;
+  if (error && !data) return <div className="page"><div className="alert alert-danger">{error}</div></div>;
   if (!data) return <Loader label="Loading property…" />;
 
-  const { property: p, history } = data;
+  const { property: p, history, chainStatus } = data;
+  const chainMissingNft = !!(p.nftTokenId && chainStatus && !chainStatus.minted);
+  const chainMissingListing = !!(
+    p.status === "listed" &&
+    chainStatus &&
+    chainStatus.minted &&
+    !chainStatus.listed
+  );
   const isOwner = address && p.ownerWallet?.toLowerCase() === address.toLowerCase();
   const images = p.images || [];
   const activePhoto = images[Math.min(activeImg, images.length - 1)] || null;
@@ -64,9 +81,11 @@ export default function PropertyDetail() {
       for (const file of picked.slice(0, 5)) fd.append("documents", file);
       await api.postForm(`/api/properties/${p.id}/ownership-docs`, fd);
       setNotice("Ownership document(s) uploaded.");
+      toast.success("Documents uploaded", "Ownership document(s) uploaded.");
       await load();
     } catch (err) {
       setError(err.message);
+      toast.error("Upload failed", err.message);
     } finally {
       setDocsUploading(false);
       e.target.value = "";
@@ -79,9 +98,11 @@ export default function PropertyDetail() {
     try {
       await api.del(`/api/properties/${p.id}/ownership-docs/${docId}`);
       setNotice("");
+      toast.info("Document removed", "Ownership document removed.");
       await load();
     } catch (err) {
       setError(err.message);
+      toast.error("Remove failed", err.message);
     }
   };
 
@@ -96,9 +117,11 @@ export default function PropertyDetail() {
       for (const file of picked.slice(0, 6)) fd.append("images", file);
       await api.postForm(`/api/properties/${p.id}/images`, fd);
       setNotice("Photos added.");
+      toast.success("Photos added", "Property photo(s) uploaded.");
       await load();
     } catch (err) {
       setError(err.message);
+      toast.error("Upload failed", err.message);
     } finally {
       setUploading(false);
       e.target.value = ""; // allow picking the same file again
@@ -111,9 +134,11 @@ export default function PropertyDetail() {
     try {
       await api.del(`/api/properties/${p.id}/images/${imageId}`);
       setActiveImg(0);
+      toast.info("Photo removed", "Property photo removed.");
       await load();
     } catch (err) {
       setError(err.message);
+      toast.error("Remove failed", err.message);
     }
   };
 
@@ -124,27 +149,67 @@ export default function PropertyDetail() {
     setError("");
     try {
       if (!p.nftTokenId) throw new Error("This property has not been minted yet.");
+      if (chainMissingNft) {
+        throw new Error(
+          "This property's NFT is missing on-chain (the local Hardhat node may have been restarted). Run \"cd backend && npm run chain:resync\" first."
+        );
+      }
+      const numericPrice = Number(price);
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+        throw new Error("Please enter a listing price greater than 0 ETH.");
+      }
       const wei = ethers.parseEther(price);
 
-      const signer = await getSigner();
+      const signer = await getSigner(address);
+      const signerAddr = (await signer.getAddress()).toLowerCase();
       const nft = nftContract(signer);
       const market = marketContract(signer);
 
-      const approved = await nft.getApproved(p.nftTokenId);
-      if (approved.toLowerCase() !== MARKETPLACE_ADDRESS.toLowerCase()) {
+      const onchainOwner = (await nft.ownerOf(p.nftTokenId)).toLowerCase();
+      if (onchainOwner !== signerAddr) {
+        throw new Error(
+          `On-chain owner (${shortAddr(onchainOwner)}) does not match your wallet (${shortAddr(signerAddr)}).`
+        );
+      }
+
+      const [approved, approvedForAll] = await Promise.all([
+        nft.getApproved(p.nftTokenId),
+        nft.isApprovedForAll(signerAddr, MARKETPLACE_ADDRESS),
+      ]);
+      const needsApprove =
+        !approvedForAll && approved.toLowerCase() !== MARKETPLACE_ADDRESS.toLowerCase();
+
+      if (needsApprove) {
         const approveTx = await nft.approve(MARKETPLACE_ADDRESS, p.nftTokenId);
         await approveTx.wait();
       }
-      const listTx = await market.listProperty(p.nftTokenId, wei);
+
+      let listTx;
+      try {
+        listTx = await market.listProperty(p.nftTokenId, wei);
+      } catch (err) {
+        // MetaMask RPC cache can briefly lag 1 block right after approve().
+        if (needsApprove && err?.code !== "ACTION_REJECTED" && err?.code !== 4001) {
+          await new Promise((r) => setTimeout(r, 400));
+          listTx = await market.listProperty(p.nftTokenId, wei);
+        } else {
+          throw err;
+        }
+      }
       await listTx.wait();
       await api.patch(`/api/properties/${p.id}/list`, { price: wei.toString(), txHash: listTx.hash });
 
       setListOpen(false);
       setPrice("");
       setNotice("Property listed for sale.");
+      toast.success("Property listed on-chain", `“${p.title}” is now listed for ${price} ETH.`, {
+        meta: `tx ${shortAddr(listTx.hash)}`,
+      });
       await load();
     } catch (err) {
-      setError(err.message);
+      const msg = formatChainError(err);
+      setError(msg);
+      toast.error("Listing failed", msg);
     } finally {
       setBusy("");
     }
@@ -155,23 +220,31 @@ export default function PropertyDetail() {
     e.preventDefault();
     setBusy("request");
     setError("");
+    let createdRequestId = null;
     try {
       if (!requestDocs.citizenship || !requestDocs.pan) {
         throw new Error("Please attach both your citizenship certificate and your PAN card.");
       }
+
+      const signer = await getSigner(address);
+      const market = marketContract(signer);
+      const listing = await market.listings(p.nftTokenId);
+      if (!listing.active) {
+        throw new Error("This property is not actively listed on-chain yet.");
+      }
+
       const fd = new FormData();
       fd.append("propertyId", String(p.id));
       fd.append("citizenship", requestDocs.citizenship);
       fd.append("pan", requestDocs.pan);
 
       const res = await api.postForm("/api/requests", fd);
+      createdRequestId = res.request.id;
       const { tokenId, documentHash } = res.chain;
 
-      const signer = await getSigner();
-      const market = marketContract(signer);
       const tx = await market.createRequest(tokenId, documentHash);
-      await tx.wait();
-      const onchainRequestId = Number(await market.requestCount());
+      const receipt = await tx.wait();
+      const onchainRequestId = await extractRequestIdFromReceipt(market, receipt);
 
       await api.patch(`/api/requests/${res.request.id}/onchain`, {
         onchainRequestId,
@@ -180,9 +253,25 @@ export default function PropertyDetail() {
 
       setRequestOpen(false);
       setRequestDocs({ citizenship: null, pan: null });
+      toast.success(
+        "Purchase request sent",
+        `Request #${onchainRequestId} created on-chain. Documents remain locked until the seller accepts.`,
+        { meta: `tx ${shortAddr(tx.hash)}` }
+      );
       navigate(`/requests/${res.request.id}`);
     } catch (err) {
-      setError(err.message);
+      if (createdRequestId) {
+        try {
+          await api.del(`/api/requests/${createdRequestId}`);
+        } catch {
+          /* best-effort cleanup of unlinked draft request */
+        }
+      }
+      setRequestOpen(false);
+      const msg = formatChainError(err);
+      setError(msg);
+      toast.error("Request failed", msg);
+      if (err?.status === 409) await load();
     } finally {
       setBusy("");
     }
@@ -207,6 +296,19 @@ export default function PropertyDetail() {
 
       {notice && <div className="alert alert-success">{notice}</div>}
       {error && <div className="alert alert-danger">{error}</div>}
+      {chainMissingNft && (
+        <div className="alert alert-warn">
+          This property&apos;s NFT (#{p.nftTokenId}) is not on the current blockchain (the local
+          Hardhat node was likely restarted). Run <code>cd backend &amp;&amp; npm run chain:resync</code>{" "}
+          to re-mint it on-chain before listing or buying.
+        </div>
+      )}
+      {chainMissingListing && (
+        <div className="alert alert-warn">
+          This property is marked as listed in the database, but its on-chain listing is inactive.
+          The owner must list it again before purchase requests can be created.
+        </div>
+      )}
 
       <div className="gallery">
         <div className="gallery-toolbar">

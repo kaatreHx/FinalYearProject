@@ -99,4 +99,77 @@ describe("Land Chain contracts", function () {
       marketplace.connect(seller).createRequest(TOKEN_ID, DOC_HASH)
     ).to.be.revertedWith("Marketplace: cannot buy your own property");
   });
+
+  it("supports listing, updating price, cancelling, and rejecting requests", async function () {
+    await mintTo(seller.address);
+    const marketAddr = await marketplace.getAddress();
+
+    // Cannot list without NFT approval or zero price.
+    await expect(marketplace.connect(seller).listProperty(TOKEN_ID, 0)).to.be.revertedWith(
+      "Marketplace: price must be > 0"
+    );
+    await expect(marketplace.connect(seller).listProperty(TOKEN_ID, PRICE)).to.be.revertedWith(
+      "Marketplace: approve NFT first"
+    );
+
+    // Approve and list, then update price without re-approving.
+    await nft.connect(seller).approve(marketAddr, TOKEN_ID);
+    await marketplace.connect(seller).listProperty(TOKEN_ID, PRICE);
+    const NEW_PRICE = ethers.parseEther("2.5");
+    await expect(marketplace.connect(seller).listProperty(TOKEN_ID, NEW_PRICE))
+      .to.emit(marketplace, "PropertyListed")
+      .withArgs(TOKEN_ID, seller.address, NEW_PRICE);
+
+    let listing = await marketplace.listings(TOKEN_ID);
+    expect(listing.active).to.equal(true);
+    expect(listing.price).to.equal(NEW_PRICE);
+
+    // Cancel listing -> createRequest must revert.
+    await expect(marketplace.connect(seller).cancelListing(TOKEN_ID))
+      .to.emit(marketplace, "ListingCancelled")
+      .withArgs(TOKEN_ID);
+    await expect(
+      marketplace.connect(buyer).createRequest(TOKEN_ID, DOC_HASH)
+    ).to.be.revertedWith("Marketplace: property not listed");
+
+    // Re-list and test seller rejection.
+    await marketplace.connect(seller).listProperty(TOKEN_ID, NEW_PRICE);
+    await marketplace.connect(buyer).createRequest(TOKEN_ID, DOC_HASH);
+    await expect(marketplace.connect(seller).rejectRequest(1))
+      .to.emit(marketplace, "RequestRejected")
+      .withArgs(1);
+
+    const req = await marketplace.getRequest(1);
+    expect(req.status).to.equal(4); // Rejected
+    listing = await marketplace.listings(TOKEN_ID);
+    expect(listing.active).to.equal(false);
+  });
+
+  it("allows the buyer to re-list and resell the property after purchase", async function () {
+    await mintTo(seller.address);
+    const marketAddr = await marketplace.getAddress();
+
+    await nft.connect(seller).approve(marketAddr, TOKEN_ID);
+    await marketplace.connect(seller).listProperty(TOKEN_ID, PRICE);
+    await marketplace.connect(buyer).createRequest(TOKEN_ID, DOC_HASH);
+    await marketplace.connect(seller).acceptRequest(1);
+    await marketplace.connect(gov).govApproveRequest(1);
+    await marketplace.connect(buyer).payAndTransfer(1, { value: PRICE });
+
+    // New owner (buyer) lists via setApprovalForAll and sells to `other`.
+    const RESALE_PRICE = ethers.parseEther("3");
+    await nft.connect(buyer).setApprovalForAll(marketAddr, true);
+    await expect(marketplace.connect(buyer).listProperty(TOKEN_ID, RESALE_PRICE))
+      .to.emit(marketplace, "PropertyListed")
+      .withArgs(TOKEN_ID, buyer.address, RESALE_PRICE);
+
+    await marketplace.connect(other).createRequest(TOKEN_ID, DOC_HASH);
+    await marketplace.connect(buyer).acceptRequest(2);
+    await marketplace.connect(gov).govApproveRequest(2);
+    await marketplace.connect(other).payAndTransfer(2, { value: RESALE_PRICE });
+
+    expect(await nft.ownerOf(TOKEN_ID)).to.equal(other.address);
+    const history = await nft.getOwnershipHistory(TOKEN_ID);
+    expect(history.length).to.equal(3);
+  });
 });

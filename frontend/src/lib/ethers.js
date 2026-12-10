@@ -93,9 +93,50 @@ export async function connectWallet() {
   return { provider, signer, address };
 }
 
-export async function getSigner() {
+export async function getSigner(expectedAddress) {
+  if (!hasMetaMask()) {
+    throw new Error("MetaMask is not installed. Please install the browser extension.");
+  }
+  if (!NFT_ADDRESS || !MARKETPLACE_ADDRESS) {
+    throw new Error("Contract addresses are not configured in frontend/.env.");
+  }
+
+  await window.ethereum.request({ method: "eth_requestAccounts" });
+  await switchToLocalChain();
+
   const provider = new ethers.BrowserProvider(window.ethereum);
-  return provider.getSigner();
+  const signer = await provider.getSigner();
+  const signerAddress = (await signer.getAddress()).toLowerCase();
+
+  if (expectedAddress && signerAddress !== expectedAddress.toLowerCase()) {
+    throw new Error(
+      `Active MetaMask account (${shortAddr(signerAddress)}) does not match your signed-in wallet (${shortAddr(expectedAddress)}). Switch accounts in MetaMask or sign out and reconnect.`
+    );
+  }
+
+  const code = await provider.getCode(MARKETPLACE_ADDRESS);
+  if (!code || code === "0x") {
+    throw new Error(
+      `No contract found at ${shortAddr(MARKETPLACE_ADDRESS)} on Hardhat Localhost. Deploy contracts ("cd contracts && npm run deploy") and restart/resync.`
+    );
+  }
+
+  return signer;
+}
+
+/** Parse RequestCreated event id from a createRequest receipt, falling back to requestCount(). */
+export async function extractRequestIdFromReceipt(market, receipt) {
+  for (const log of receipt?.logs || []) {
+    try {
+      const parsed = market.interface.parseLog(log);
+      if (parsed && parsed.name === "RequestCreated") {
+        return Number(parsed.args.requestId ?? parsed.args[0]);
+      }
+    } catch {
+      /* ignore logs from other contracts */
+    }
+  }
+  return Number(await market.requestCount());
 }
 
 export const nftContract = (runner) => new ethers.Contract(NFT_ADDRESS, NFT_ABI, runner);
@@ -105,4 +146,36 @@ export const marketContract = (runner) =>
 export function shortAddr(a) {
   if (!a) return "";
   return `${a.slice(0, 6)}…${a.slice(-4)}`;
+}
+
+/** Extract a concise, user-friendly message from ethers.js / MetaMask errors. */
+export function formatChainError(err) {
+  if (!err) return "Transaction failed.";
+  if (err.code === "ACTION_REJECTED" || err.code === 4001) {
+    return "Transaction was cancelled in MetaMask.";
+  }
+
+  const nested =
+    err?.info?.error?.data?.message ||
+    err?.info?.error?.message ||
+    err?.data?.message ||
+    err?.error?.message ||
+    "";
+
+  const raw = [err.reason, nested, err.shortMessage, err.message].filter(Boolean).join(" | ");
+
+  if (/nonce too high|invalid.*nonce|nonce.*expected|incorrect nonce/i.test(raw)) {
+    return "MetaMask's cached nonce is out of sync with the local Hardhat node. In MetaMask open Settings → Advanced → Clear activity tab data, then try again.";
+  }
+  if (/ERC721NonexistentToken/i.test(raw)) {
+    return "This property's NFT does not exist on-chain (Hardhat may have been restarted). Run \"cd backend && npm run chain:resync\" first.";
+  }
+  if (/insufficient funds/i.test(raw)) {
+    return "Insufficient ETH in your MetaMask account to cover the transaction.";
+  }
+
+  if (err.reason) return err.reason;
+  if (nested) return nested.replace(/^VM Exception while processing transaction:\s*(reverted with reason string\s*)?/i, "").replace(/^'|'$/g, "");
+  if (err.shortMessage && !/could not coalesce error/i.test(err.shortMessage)) return err.shortMessage;
+  return err.message || "Transaction failed.";
 }

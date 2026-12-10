@@ -1,10 +1,12 @@
 import { useNavigate, useLocation } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 import { hasMetaMask } from "../lib/ethers";
 
 export default function Login() {
   const { user, connect, connecting } = useAuth();
+  const toast = useToast();
   const [error, setError] = useState("");
   const navigate = useNavigate();
   const location = useLocation();
@@ -21,7 +23,9 @@ export default function Login() {
       await connect();
       navigate(from, { replace: true });
     } catch (err) {
-      setError(err.message || "Login failed.");
+      const msg = err.message || "Login failed.";
+      setError(msg);
+      toast.error("Connection failed", msg);
     }
   };
 
